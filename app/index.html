@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <title>Notestream</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+
+  <body>
+    <header class="toolbar">
+      <button id="open-folder" type="button">Open folder…</button>
+      <span id="folder" class="folder"></span>
+      <button id="new-note" type="button" class="accent" title="New note (⌘N)">New note</button>
+      <div class="segmented" role="group" aria-label="View">
+        <button id="view-notes" type="button" class="active">Notes</button>
+        <button id="view-todos" type="button">Open todos</button>
+      </div>
+      <input id="search" type="search" placeholder="Filter…" autocomplete="off" spellcheck="false" />
+      <select id="sort" title="Sort order" autocomplete="off">
+        <option value="modified">Last edited</option>
+        <option value="created">Created</option>
+        <option value="title">Title</option>
+      </select>
+      <button id="reload" type="button" title="Reload folder">Reload</button>
+    </header>
+    <nav id="tags" class="tag-bar" aria-label="Tags"></nav>
+    <div id="status" class="status"></div>
+    <main id="stream" class="stream"></main>
+  </body>
+</html>
