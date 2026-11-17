@@ -6,7 +6,7 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree, HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
-import { Annotation, type Extension, type Range, Transaction } from "@codemirror/state";
+import { Annotation, type Extension, Prec, type Range, Transaction } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
@@ -89,29 +89,55 @@ const mark = (cls: string) => Decoration.mark({ class: cls });
 function previewDecorations(view: EditorView): DecorationSet {
   const { state } = view;
   const doc = state.doc;
+  const first = doc.lineAt(view.viewport.from);
+  const last = doc.lineAt(view.viewport.to);
+  const visibleFrom = first.from;
+  const visibleTo = last.to;
 
   // Lines touched by a selection show raw markdown; everything else is "rendered".
   const active = new Set<number>();
   if (view.hasFocus)
-    for (const r of state.selection.ranges)
-      for (let n = doc.lineAt(r.from).number; n <= doc.lineAt(r.to).number; n++) active.add(n);
+    for (const r of state.selection.ranges) {
+      const from = Math.max(first.number, doc.lineAt(r.from).number);
+      const to = Math.min(last.number, doc.lineAt(r.to).number);
+      for (let n = from; n <= to; n++) active.add(n);
+    }
   const isActive = (pos: number) => active.has(doc.lineAt(pos).number);
 
   const out: Range<Decoration>[] = [];
+  const listDepths = new Map<number, number>();
   const lineClass = (from: number, to: number, cls: string) => {
-    for (let pos = from; pos <= to; pos = doc.lineAt(pos).to + 1) out.push(Decoration.line({ class: cls }).range(doc.lineAt(pos).from));
+    if (to < visibleFrom || from > visibleTo) return;
+    const start = doc.lineAt(Math.max(from, visibleFrom)).number;
+    const end = doc.lineAt(Math.min(to, visibleTo)).number;
+    for (let n = start; n <= end; n++) out.push(Decoration.line({ class: cls }).range(doc.line(n).from));
+  };
+  const within = (decoration: Decoration, from: number, to: number) => {
+    const start = Math.max(from, visibleFrom);
+    const end = Math.min(to, visibleTo);
+    if (end > start) out.push(decoration.range(start, end));
   };
   /** Hides [from, to), plus one following space (for `# `, `> `, `- `). */
   const hide = (from: number, to: number, withSpace = false) => {
     const end = withSpace && doc.sliceString(to, to + 1) === " " ? to + 1 : to;
-    if (end > from) out.push(hidden.range(from, end));
+    within(hidden, from, end);
   };
 
-  const tree = ensureSyntaxTree(state, doc.length, 100) ?? syntaxTree(state);
-  tree.iterate({
+  const tree = ensureSyntaxTree(state, visibleTo, 10) ?? syntaxTree(state);
+  tree.iterate({ from: visibleFrom, to: visibleTo,
     enter(node) {
       const parent = node.node.parent?.name ?? "";
       const off = !isActive(node.from);
+      if (node.name === "ListItem") {
+        let depth = 0;
+        for (let ancestor = node.node.parent; ancestor; ancestor = ancestor.parent)
+          if (ancestor.name === "ListItem") depth++;
+        if (depth) {
+          const start = doc.lineAt(Math.max(node.from, visibleFrom)).number;
+          const end = doc.lineAt(Math.min(node.to, visibleTo)).number;
+          for (let n = start; n <= end; n++) listDepths.set(doc.line(n).from, depth);
+        }
+      }
       switch (node.name) {
         case "ATXHeading1":
         case "ATXHeading2":
@@ -133,7 +159,7 @@ function previewDecorations(view: EditorView): DecorationSet {
           if (off) hide(node.from, node.to);
           break;
         case "InlineCode":
-          out.push(mark("cm-inline-code").range(node.from, node.to));
+          within(mark("cm-inline-code"), node.from, node.to);
           break;
         case "CodeMark":
           if (off && parent === "InlineCode") hide(node.from, node.to);
@@ -152,10 +178,10 @@ function previewDecorations(view: EditorView): DecorationSet {
           lineClass(node.from, node.to, "cm-table");
           return false;
         case "HorizontalRule":
-          if (off) out.push(rule.range(node.from, node.to));
+          if (off) within(rule, node.from, node.to);
           break;
         case "Link":
-          out.push(mark("cm-link").range(node.from, node.to));
+          within(mark("cm-link"), node.from, node.to);
           break;
         case "LinkMark":
         case "LinkTitle":
@@ -164,33 +190,54 @@ function previewDecorations(view: EditorView): DecorationSet {
         case "URL":
           if (parent === "Link") {
             if (off) hide(node.from, node.to);
-          } else out.push(mark("cm-link").range(node.from, node.to));
+          } else within(mark("cm-link"), node.from, node.to);
           break;
         case "ListMark":
           if (!off) break;
           if (node.node.nextSibling?.name === "Task") hide(node.from, node.to, true);
-          else if (node.node.parent?.parent?.name === "BulletList") out.push(bullet.range(node.from, node.to));
+          else if (node.node.parent?.parent?.name === "BulletList") within(bullet, node.from, node.to);
           break;
         case "TaskMarker": {
           const state = todoState(doc.sliceString(node.from + 1, node.from + 2));
           if (state !== "open") lineClass(node.from, node.from, `cm-task-${state}`);
-          if (off) out.push(checkbox[state].range(node.from, node.to));
+          if (off) within(checkbox[state], node.from, node.to);
           break;
         }
       }
     },
   });
+  const indents: Decoration[] = [];
+  for (const [pos, depth] of listDepths) {
+    const indent = indents[depth] ??= Decoration.line({ attributes: { style: `padding-left: ${depth}em` } });
+    out.push(indent.range(pos));
+  }
   return Decoration.set(out, true);
 }
 
 const livePreview = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
+    private activeLines: number[] = [];
     constructor(view: EditorView) {
+      this.selectionLinesChanged(view);
       this.decorations = previewDecorations(view);
     }
+    private selectionLinesChanged(view: EditorView): boolean {
+      const ranges = view.state.selection.ranges;
+      let changed = this.activeLines.length !== ranges.length * 2;
+      for (let i = 0; i < ranges.length; i++) {
+        const from = view.state.doc.lineAt(ranges[i].from).number;
+        const to = view.state.doc.lineAt(ranges[i].to).number;
+        if (this.activeLines[i * 2] !== from || this.activeLines[i * 2 + 1] !== to) changed = true;
+        this.activeLines[i * 2] = from;
+        this.activeLines[i * 2 + 1] = to;
+      }
+      this.activeLines.length = ranges.length * 2;
+      return changed;
+    }
     update(u: ViewUpdate) {
-      if (u.docChanged || u.selectionSet || u.focusChanged || syntaxTree(u.startState) !== syntaxTree(u.state))
+      const activeChanged = (u.docChanged || u.selectionSet) && this.selectionLinesChanged(u.view);
+      if (u.docChanged || u.viewportChanged || u.focusChanged || activeChanged || syntaxTree(u.startState) !== syntaxTree(u.state))
         this.decorations = previewDecorations(u.view);
     }
   },
@@ -244,6 +291,24 @@ function linkAt(view: EditorView, x: number, y: number): string | null {
     if (url) return view.state.sliceDoc(url.from, url.to);
   }
   return null;
+}
+
+/** At the start of list text, unlist the line along with its indentation in one edit. */
+function backspaceListPrefix(view: EditorView): boolean {
+  const { state } = view;
+  if (state.selection.ranges.length !== 1 || !state.selection.main.empty) return false;
+  const cursor = state.selection.main.head;
+  const line = state.doc.lineAt(cursor);
+  const quoteLength = /^(?:[ \t]*>[ \t]?)+/.exec(line.text)?.[0].length ?? 0;
+  const content = line.text.slice(quoteLength);
+  const list = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX-]\][ \t]+)?/.exec(content);
+  const start = line.from + quoteLength;
+  if (list ? cursor !== start + list[0].length : cursor !== line.to || !/^[ \t]+$/.test(content)) return false;
+
+  for (let node: SyntaxNode | null = syntaxTree(state).resolveInner(cursor - 1, 1); node; node = node.parent)
+    if (node.name === "FencedCode" || node.name === "CodeBlock") return false;
+  view.dispatch({ changes: { from: start, to: cursor }, selection: { anchor: start } });
+  return true;
 }
 
 /** Move the current list item and its continuation/children one indentation step. */
@@ -300,6 +365,7 @@ export function createBodyEditor(doc: string, opts: EditorOptions & { openLink: 
   return new EditorView({
     doc,
     extensions: [
+      Prec.highest(keymap.of([{ key: "Backspace", run: backspaceListPrefix }])),
       keymap.of([
         { key: "Tab", run: (view) => changeListIndent(view, "indent") },
         { key: "Shift-Tab", run: (view) => changeListIndent(view, "dedent") },
